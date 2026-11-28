@@ -4,7 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Chess Zerocavestra</title>
-  <script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <style>
     :root {
       --bg: #0b1120;
@@ -163,6 +162,7 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
     }
 
     .status-bar {
@@ -184,6 +184,7 @@
       font-weight: 700;
       background: rgba(56, 189, 248, 0.16);
       color: var(--accent);
+      white-space: nowrap;
     }
 
     .captured-row {
@@ -374,11 +375,15 @@
 
     <div id="roomPanel" class="room-panel">
       <div class="room-status">
-        <span id="roomStatusText">Buat room untuk mulai main bareng</span>
-        <span id="myColorBadge" class="badge">-</span>
+        <span id="roomStatusText">Buat room lalu kirim link ke grup WA</span>
+        <span id="myColorBadge" class="badge">ONLINE</span>
       </div>
       <div id="createRow" class="room-row">
         <button id="createRoomBtn" class="primary" style="flex:1;">➕ Buat Room (Jadi Putih)</button>
+      </div>
+      <div id="joinRow" class="room-row">
+        <input id="joinCodeInput" class="room-input" placeholder="Atau masukkan kode room..." maxlength="8" style="text-transform:uppercase;" />
+        <button id="joinCodeBtn">Masuk</button>
       </div>
       <div id="shareRow" class="room-row" style="display:none;">
         <input id="roomLinkInput" class="room-input" readonly />
@@ -423,6 +428,8 @@
   </div>
 
   <script>
+    const DB_URL = 'https://zero-cavestra-default-rtdb.asia-southeast1.firebasedatabase.app';
+
     const GLYPHS = {
       wK: '♔', wQ: '♕', wR: '♖', wB: '♗', wN: '♘', wP: '♙',
       bK: '♚', bQ: '♛', bR: '♜', bB: '♝', bN: '♞', bP: '♟'
@@ -447,17 +454,17 @@
     let legalTargets = [];
     let hintMove = null;
     let flipped = false;
-    let mode = 'ai'; // 'ai' | 'local' | 'online'
+    let mode = 'ai';
     let aiLevel = 2;
     let aiThinking = false;
     let pendingPromo = null;
 
-    // Online PeerJS state
-    let peer = null;
-    let conn = null;
+    // Firebase Realtime Sync State
     let myColor = 'w';
     let onlineConnected = false;
     let currentRoomCode = '';
+    let pollTimer = null;
+    let lastSyncedStep = 0;
 
     // Drag state
     let drag = null;
@@ -471,9 +478,22 @@
         castling: { ...s.castling },
         ep: s.ep ? { ...s.ep } : null,
         lastMove: s.lastMove ? { ...s.lastMove } : null,
-        captured: { w: [...s.captured.w], b: [...s.captured.b] },
-        moves: s.moves
+        captured: { w: [...(s.captured?.w || [])], b: [...(s.captured?.b || [])] },
+        moves: s.moves || 0
       };
+    }
+
+    function normalizeFirebaseBoard(rawBoard) {
+      const b = Array.from({ length: 8 }, () => Array(8).fill(null));
+      if (!rawBoard) return b;
+      for (let r = 0; r < 8; r++) {
+        const row = rawBoard[r];
+        if (!row) continue;
+        for (let c = 0; c < 8; c++) {
+          b[r][c] = row[c] || null;
+        }
+      }
+      return b;
     }
 
     function initGame() {
@@ -733,7 +753,7 @@
       }
     }
 
-    function commitMove(m, promoChoice = null, isRemote = false) {
+    async function commitMove(m, promoChoice = null) {
       history.push(cloneState(state));
       state = applyMove(state, m, promoChoice);
       selected = null;
@@ -741,8 +761,9 @@
       hintMove = null;
       render();
 
-      if (mode === 'online' && !isRemote && conn && conn.open) {
-        conn.send({ type: 'move', m, promoChoice });
+      if (mode === 'online' && currentRoomCode) {
+        lastSyncedStep += 1;
+        await pushRoomState(lastSyncedStep);
       }
 
       if (mode === 'ai' && state.turn === 'b' && legalMoves(state, 'b').length > 0) {
@@ -886,110 +907,168 @@
     window.addEventListener('pointerup', onWindowPointerUp);
     window.addEventListener('pointercancel', () => { if (drag) { endDragVisual(); render(); } });
 
-    // ================== ONLINE PEERJS ROOM ==================
-    function cleanupPeer() {
+    // ================== FIREBASE REALTIME DATABASE ROOM ==================
+    function stopRoomSync() {
       onlineConnected = false;
-      if (conn) { try { conn.close(); } catch {} conn = null; }
-      if (peer) { try { peer.destroy(); } catch {} peer = null; }
       currentRoomCode = '';
+      lastSyncedStep = 0;
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     }
 
-    function setupConnection(c) {
-      conn = c;
-      conn.on('open', () => {
-        onlineConnected = true;
-        document.getElementById('roomStatusText').textContent = '🟢 Lawan terhubung! Selamat bermain';
-        render();
+    async function fbRequest(path, method = 'GET', body = null) {
+      const res = await fetch(`${DB_URL}/rooms/${path}.json`, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined
       });
-      conn.on('data', data => {
-        if (!data || typeof data !== 'object') return;
-        if (data.type === 'move' && data.m) {
-          commitMove(data.m, data.promoChoice || null, true);
-        } else if (data.type === 'reset') {
-          initGame();
-        }
-      });
-      conn.on('close', () => {
-        onlineConnected = false;
-        document.getElementById('roomStatusText').textContent = '🔴 Lawan keluar dari room';
-        render();
-      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return await res.json();
     }
 
-    function waitForPeerJS(cb) {
-      if (typeof Peer !== 'undefined') return cb();
-      document.getElementById('roomStatusText').textContent = '⏳ Memuat modul online...';
-      let tries = 0;
-      const t = setInterval(() => {
-        tries++;
-        if (typeof Peer !== 'undefined') {
-          clearInterval(t);
-          cb();
-        } else if (tries > 25) {
-          clearInterval(t);
-          document.getElementById('roomStatusText').textContent = '⚠️ Gagal memuat jaringan online. Coba refresh.';
-        }
-      }, 200);
-    }
-
-    function createOnlineRoom() {
-      waitForPeerJS(() => {
-        cleanupPeer();
-        myColor = 'w';
-        flipped = false;
-        initGame();
-
-        const code = Math.random().toString(36).substring(2, 7).toUpperCase();
-        currentRoomCode = code;
-        const peerId = 'zc-chess-' + code;
-
-        document.getElementById('myColorBadge').textContent = 'KAMU: PUTIH';
-        document.getElementById('roomStatusText').textContent = '⏳ Membuat room...';
-
-        peer = new Peer(peerId);
-        peer.on('open', () => {
-          const shareUrl = `${location.origin}${location.pathname}?room=${code}`;
-          document.getElementById('roomLinkInput').value = shareUrl;
-          document.getElementById('shareRow').style.display = 'flex';
-          document.getElementById('roomStatusText').textContent = '🟡 Menunggu teman klik link...';
+    async function pushRoomState(stepNum) {
+      if (!currentRoomCode) return;
+      try {
+        await fbRequest(currentRoomCode, 'PATCH', {
+          step: stepNum,
+          state: {
+            board: state.board,
+            turn: state.turn,
+            castling: state.castling,
+            ep: state.ep || false,
+            lastMove: state.lastMove || false,
+            captured: state.captured,
+            moves: state.moves
+          },
+          updatedAt: Date.now()
         });
-        peer.on('connection', incoming => {
-          if (conn && conn.open) { incoming.close(); return; }
-          setupConnection(incoming);
-        });
-        peer.on('error', err => {
-          document.getElementById('roomStatusText').textContent = '⚠️ Koneksi error: ' + (err.type || 'coba lagi');
-        });
-      });
+      } catch (e) {
+        document.getElementById('roomStatusText').textContent = '⚠️ Gagal mengirim langkah, cek internet';
+      }
     }
 
-    function joinOnlineRoom(code) {
+    function applyRemoteRoomData(data) {
+      if (!data || !data.state) return;
+      const s = data.state;
+      state = {
+        board: normalizeFirebaseBoard(s.board),
+        turn: s.turn || 'w',
+        castling: s.castling || { wK: false, wQ: false, bK: false, bQ: false },
+        ep: s.ep && typeof s.ep === 'object' ? s.ep : null,
+        lastMove: s.lastMove && typeof s.lastMove === 'object' ? s.lastMove : null,
+        captured: {
+          w: Array.isArray(s.captured?.w) ? s.captured.w : [],
+          b: Array.isArray(s.captured?.b) ? s.captured.b : []
+        },
+        moves: s.moves || 0
+      };
+      selected = null;
+      legalTargets = [];
+      hintMove = null;
+      render();
+    }
+
+    function startRoomPolling(code) {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(async () => {
+        if (mode !== 'online' || currentRoomCode !== code) return;
+        try {
+          const data = await fbRequest(code, 'GET');
+          if (!data) {
+            document.getElementById('roomStatusText').textContent = '⚠️ Room tidak ditemukan';
+            return;
+          }
+          if (data.guestJoined && !onlineConnected) {
+            onlineConnected = true;
+            document.getElementById('roomStatusText').textContent = `🟢 Lawan terhubung! (Room ${code})`;
+            render();
+          }
+          if (typeof data.step === 'number' && data.step > lastSyncedStep) {
+            lastSyncedStep = data.step;
+            applyRemoteRoomData(data);
+          }
+        } catch {}
+      }, 900);
+    }
+
+    async function createOnlineRoom() {
+      stopRoomSync();
+      myColor = 'w';
+      flipped = false;
+      initGame();
+
+      const code = Math.random().toString(36).substring(2, 7).toUpperCase();
+      currentRoomCode = code;
+      lastSyncedStep = 1;
+
+      document.getElementById('myColorBadge').textContent = 'KAMU: PUTIH';
+      document.getElementById('roomStatusText').textContent = '⏳ Membuat room di server...';
+
+      try {
+        await fbRequest(code, 'PUT', {
+          createdAt: Date.now(),
+          guestJoined: false,
+          step: 1,
+          state: {
+            board: state.board,
+            turn: state.turn,
+            castling: state.castling,
+            ep: false,
+            lastMove: false,
+            captured: state.captured,
+            moves: 0
+          }
+        });
+
+        const shareUrl = `${location.origin}${location.pathname}?room=${code}`;
+        document.getElementById('roomLinkInput').value = shareUrl;
+        document.getElementById('shareRow').style.display = 'flex';
+        document.getElementById('joinRow').style.display = 'none';
+        document.getElementById('roomStatusText').textContent = `🟡 Room ${code} aktif! Menunggu teman...`;
+        startRoomPolling(code);
+      } catch (err) {
+        document.getElementById('roomStatusText').textContent = '⚠️ Gagal konek ke Firebase. Cek Rules / Internet.';
+      }
+    }
+
+    async function joinOnlineRoom(rawCode) {
+      const code = (rawCode || '').trim().toUpperCase();
+      if (!code) return;
+
+      stopRoomSync();
       setMode('online', false);
       myColor = 'b';
       flipped = true;
-      currentRoomCode = code.toUpperCase();
+      currentRoomCode = code;
       initGame();
 
       document.getElementById('createRow').style.display = 'none';
+      document.getElementById('joinRow').style.display = 'none';
       document.getElementById('shareRow').style.display = 'none';
       document.getElementById('myColorBadge').textContent = 'KAMU: HITAM';
-      document.getElementById('roomStatusText').textContent = `⏳ Masuk ke room ${currentRoomCode}...`;
+      document.getElementById('roomStatusText').textContent = `⏳ Masuk ke room ${code}...`;
 
-      waitForPeerJS(() => {
-        cleanupPeer();
-        peer = new Peer();
-        peer.on('open', () => {
-          const c = peer.connect('zc-chess-' + currentRoomCode, { reliable: true });
-          setupConnection(c);
-        });
-        peer.on('error', () => {
-          document.getElementById('roomStatusText').textContent = '⚠️ Room tidak ditemukan / host sudah keluar';
-        });
-      });
+      try {
+        const data = await fbRequest(code, 'GET');
+        if (!data || !data.state) {
+          document.getElementById('roomStatusText').textContent = `⚠️ Room ${code} tidak ditemukan!`;
+          document.getElementById('createRow').style.display = 'flex';
+          document.getElementById('joinRow').style.display = 'flex';
+          return;
+        }
+
+        await fbRequest(code, 'PATCH', { guestJoined: true });
+        onlineConnected = true;
+        lastSyncedStep = data.step || 1;
+        applyRemoteRoomData(data);
+        document.getElementById('roomStatusText').textContent = `🟢 Terhubung di Room ${code}!`;
+        startRoomPolling(code);
+      } catch (err) {
+        document.getElementById('roomStatusText').textContent = '⚠️ Gagal masuk room. Coba refresh.';
+      }
     }
 
-    function setMode(newMode, resetPeer = true) {
-      if (resetPeer) cleanupPeer();
+    function setMode(newMode, resetRoom = true) {
+      if (resetRoom) stopRoomSync();
       mode = newMode;
 
       document.getElementById('tabAi').classList.toggle('primary', mode === 'ai');
@@ -999,8 +1078,9 @@
       document.getElementById('diffBtn').style.display = mode === 'ai' ? 'inline-block' : 'none';
       document.getElementById('roomPanel').classList.toggle('open', mode === 'online');
 
-      if (mode === 'online' && resetPeer) {
+      if (mode === 'online' && resetRoom) {
         document.getElementById('createRow').style.display = 'flex';
+        document.getElementById('joinRow').style.display = 'flex';
         document.getElementById('shareRow').style.display = 'none';
         document.getElementById('roomStatusText').textContent = 'Buat room lalu kirim link ke grup WA';
         document.getElementById('myColorBadge').textContent = 'ONLINE';
@@ -1009,7 +1089,7 @@
       document.getElementById('undoBtn').disabled = (mode === 'online');
       document.getElementById('hintBtn').disabled = (mode === 'online');
 
-      if (resetPeer) {
+      if (resetRoom) {
         flipped = false;
         initGame();
       }
@@ -1037,7 +1117,7 @@
           turnBadge.textContent = 'SERI';
         }
       } else if (mode === 'online' && !onlineConnected) {
-        statusText.textContent = '⏳ Menunggu lawan terhubung...';
+        statusText.textContent = '⏳ Menunggu lawan masuk room...';
         turnBadge.textContent = 'ONLINE';
       } else if (aiThinking) {
         statusText.textContent = '🤖 Bot AI sedang berpikir...';
@@ -1109,6 +1189,9 @@
     document.getElementById('tabLocal').onclick = () => setMode('local');
     document.getElementById('tabOnline').onclick = () => setMode('online');
     document.getElementById('createRoomBtn').onclick = createOnlineRoom;
+    document.getElementById('joinCodeBtn').onclick = () => {
+      joinOnlineRoom(document.getElementById('joinCodeInput').value);
+    };
 
     document.getElementById('copyLinkBtn').onclick = async () => {
       const val = document.getElementById('roomLinkInput').value;
@@ -1163,9 +1246,12 @@
       }
     };
 
-    document.getElementById('resetBtn').onclick = () => {
+    document.getElementById('resetBtn').onclick = async () => {
       initGame();
-      if (mode === 'online' && conn && conn.open) conn.send({ type: 'reset' });
+      if (mode === 'online' && currentRoomCode) {
+        lastSyncedStep += 1;
+        await pushRoomState(lastSyncedStep);
+      }
     };
 
     const urlRoom = new URLSearchParams(location.search).get('room');
