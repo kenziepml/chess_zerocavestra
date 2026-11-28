@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Chess Zerocavestra</title>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <style>
     :root {
       --bg: #0b1120;
@@ -639,10 +639,10 @@
 
       if (piece === 'wK') { ns.castling.wK = false; ns.castling.wQ = false; }
       if (piece === 'bK') { ns.castling.bK = false; ns.castling.bQ = false; }
-      if (m.fr === 7 && m.fc === 0 || m.tr === 7 && m.tc === 0) ns.castling.wQ = false;
-      if (m.fr === 7 && m.fc === 7 || m.tr === 7 && m.tc === 7) ns.castling.wK = false;
-      if (m.fr === 0 && m.fc === 0 || m.tr === 0 && m.tc === 0) ns.castling.bQ = false;
-      if (m.fr === 0 && m.fc === 7 || m.tr === 0 && m.tc === 7) ns.castling.bK = false;
+      if ((m.fr === 7 && m.fc === 0) || (m.tr === 7 && m.tc === 0)) ns.castling.wQ = false;
+      if ((m.fr === 7 && m.fc === 7) || (m.tr === 7 && m.tc === 7)) ns.castling.wK = false;
+      if ((m.fr === 0 && m.fc === 0) || (m.tr === 0 && m.tc === 0)) ns.castling.bQ = false;
+      if ((m.fr === 0 && m.fc === 7) || (m.tr === 0 && m.tc === 7)) ns.castling.bK = false;
 
       ns.ep = m.doublePawn ? { r: (m.fr + m.tr) / 2, c: m.fc } : null;
       ns.turn = enemy;
@@ -680,4 +680,500 @@
           if (!p) continue;
           const val = PIECE_VALUE[typeOf(p)] || 0;
           const centerBonus = (3.5 - Math.abs(3.5 - c)) * 4 + (3.5 - Math.abs(3.5 - r)) * 3;
-          score += colorOf(p) === 'w' ? 
+          score += colorOf(p) === 'w' ? (val + centerBonus) : -(val + centerBonus);
+        }
+      }
+      return score;
+    }
+
+    function pickBestMove(s, depth = 2) {
+      const color = s.turn;
+      const moves = legalMoves(s, color);
+      if (!moves.length) return null;
+      moves.sort(() => Math.random() - 0.5);
+
+      let bestMove = moves[0];
+      let bestScore = color === 'w' ? -Infinity : Infinity;
+      for (const m of moves) {
+        const sc = minimax(applyMove(s, m), depth - 1, -Infinity, Infinity);
+        if (color === 'w' && sc > bestScore) { bestScore = sc; bestMove = m; }
+        if (color === 'b' && sc < bestScore) { bestScore = sc; bestMove = m; }
+      }
+      return bestMove;
+    }
+
+    function minimax(s, depth, alpha, beta) {
+      const moves = legalMoves(s, s.turn);
+      if (depth === 0 || moves.length === 0) {
+        if (moves.length === 0) {
+          if (inCheck(s, s.turn)) return s.turn === 'w' ? -99999 : 99999;
+          return 0;
+        }
+        return evaluateBoard(s);
+      }
+
+      if (s.turn === 'w') {
+        let maxEval = -Infinity;
+        for (const m of moves) {
+          const ev = minimax(applyMove(s, m), depth - 1, alpha, beta);
+          maxEval = Math.max(maxEval, ev);
+          alpha = Math.max(alpha, ev);
+          if (beta <= alpha) break;
+        }
+        return maxEval;
+      } else {
+        let minEval = Infinity;
+        for (const m of moves) {
+          const ev = minimax(applyMove(s, m), depth - 1, alpha, beta);
+          minEval = Math.min(minEval, ev);
+          beta = Math.min(beta, ev);
+          if (beta <= alpha) break;
+        }
+        return minEval;
+      }
+    }
+
+    function commitMove(m, promoChoice = null, isRemote = false) {
+      history.push(cloneState(state));
+      state = applyMove(state, m, promoChoice);
+      selected = null;
+      legalTargets = [];
+      hintMove = null;
+      render();
+
+      if (mode === 'online' && !isRemote && conn && conn.open) {
+        conn.send({ type: 'move', m, promoChoice });
+      }
+
+      if (mode === 'ai' && state.turn === 'b' && legalMoves(state, 'b').length > 0) {
+        aiThinking = true;
+        render();
+        setTimeout(() => {
+          const aiMove = pickBestMove(state, aiLevel);
+          if (aiMove) {
+            history.push(cloneState(state));
+            state = applyMove(state, aiMove);
+          }
+          aiThinking = false;
+          render();
+        }, 280);
+      }
+    }
+
+    function openPromoModal(move) {
+      pendingPromo = move;
+      const modal = document.getElementById('promoModal');
+      const grid = document.getElementById('promoGrid');
+      grid.innerHTML = '';
+      const color = state.turn;
+      for (const t of ['Q', 'R', 'B', 'N']) {
+        const btn = document.createElement('button');
+        btn.className = 'promo-btn';
+        btn.textContent = GLYPHS[color + t];
+        btn.onclick = () => {
+          modal.classList.remove('open');
+          const m = pendingPromo;
+          pendingPromo = null;
+          commitMove(m, t);
+        };
+        grid.appendChild(btn);
+      }
+      modal.classList.add('open');
+    }
+
+    function executeMove(chosen) {
+      if (chosen.promo) openPromoModal(chosen);
+      else commitMove(chosen);
+    }
+
+    function getSquareFromPoint(x, y) {
+      const boardRect = document.getElementById('board').getBoundingClientRect();
+      if (x < boardRect.left || x > boardRect.right || y < boardRect.top || y > boardRect.bottom) return null;
+      const vc = Math.floor(((x - boardRect.left) / boardRect.width) * 8);
+      const vr = Math.floor(((y - boardRect.top) / boardRect.height) * 8);
+      if (vr < 0 || vr > 7 || vc < 0 || vc > 7) return null;
+      const r = flipped ? 7 - vr : vr;
+      const c = flipped ? 7 - vc : vc;
+      return { r, c };
+    }
+
+    function endDragVisual() {
+      drag = null;
+      hoverSq = null;
+      ghostEl.style.display = 'none';
+    }
+
+    function canControlCurrentTurn() {
+      if (aiThinking || pendingPromo) return false;
+      if (mode === 'ai' && state.turn === 'b') return false;
+      if (mode === 'online' && (!onlineConnected || state.turn !== myColor)) return false;
+      return true;
+    }
+
+    function onBoardPointerDown(e) {
+      if (!canControlCurrentTurn()) return;
+      const sq = getSquareFromPoint(e.clientX, e.clientY);
+      if (!sq) return;
+
+      const movesNow = legalMoves(state, state.turn);
+      if (!movesNow.length) return;
+
+      const { r, c } = sq;
+      const chosen = legalTargets.find(m => m.tr === r && m.tc === c);
+      if (chosen) {
+        executeMove(chosen);
+        return;
+      }
+
+      const p = state.board[r][c];
+      if (p && colorOf(p) === state.turn) {
+        const wasSame = selected && selected.r === r && selected.c === c;
+        selected = { r, c };
+        legalTargets = movesNow.filter(m => m.fr === r && m.fc === c);
+        drag = { r, c, piece: p, startX: e.clientX, startY: e.clientY, isDragging: false, wasSame };
+        render();
+      } else {
+        selected = null;
+        legalTargets = [];
+        render();
+      }
+    }
+
+    function onWindowPointerMove(e) {
+      if (!drag) return;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+
+      if (!drag.isDragging && Math.hypot(dx, dy) >= 8) {
+        drag.isDragging = true;
+        ghostEl.textContent = GLYPHS[drag.piece];
+        ghostEl.className = 'drag-ghost ' + (colorOf(drag.piece) === 'w' ? 'white' : 'black');
+        ghostEl.style.display = 'block';
+        render();
+      }
+
+      if (drag.isDragging) {
+        ghostEl.style.left = e.clientX + 'px';
+        ghostEl.style.top = e.clientY + 'px';
+        const sq = getSquareFromPoint(e.clientX, e.clientY);
+        const validHover = sq && legalTargets.some(m => m.tr === sq.r && m.tc === sq.c) ? sq : null;
+        const changed = (hoverSq?.r !== validHover?.r) || (hoverSq?.c !== validHover?.c);
+        if (changed) { hoverSq = validHover; render(); }
+      }
+    }
+
+    function onWindowPointerUp(e) {
+      if (!drag) return;
+      const currentDrag = drag;
+      endDragVisual();
+
+      if (currentDrag.isDragging) {
+        const dropSq = getSquareFromPoint(e.clientX, e.clientY);
+        if (dropSq) {
+          const chosen = legalTargets.find(m => m.tr === dropSq.r && m.tc === dropSq.c);
+          if (chosen) { executeMove(chosen); return; }
+        }
+        render();
+      } else if (currentDrag.wasSame) {
+        selected = null;
+        legalTargets = [];
+        render();
+      }
+    }
+
+    document.getElementById('board').addEventListener('pointerdown', onBoardPointerDown);
+    window.addEventListener('pointermove', onWindowPointerMove);
+    window.addEventListener('pointerup', onWindowPointerUp);
+    window.addEventListener('pointercancel', () => { if (drag) { endDragVisual(); render(); } });
+
+    // ================== ONLINE PEERJS ROOM ==================
+    function cleanupPeer() {
+      onlineConnected = false;
+      if (conn) { try { conn.close(); } catch {} conn = null; }
+      if (peer) { try { peer.destroy(); } catch {} peer = null; }
+      currentRoomCode = '';
+    }
+
+    function setupConnection(c) {
+      conn = c;
+      conn.on('open', () => {
+        onlineConnected = true;
+        document.getElementById('roomStatusText').textContent = '🟢 Lawan terhubung! Selamat bermain';
+        render();
+      });
+      conn.on('data', data => {
+        if (!data || typeof data !== 'object') return;
+        if (data.type === 'move' && data.m) {
+          commitMove(data.m, data.promoChoice || null, true);
+        } else if (data.type === 'reset') {
+          initGame();
+        }
+      });
+      conn.on('close', () => {
+        onlineConnected = false;
+        document.getElementById('roomStatusText').textContent = '🔴 Lawan keluar dari room';
+        render();
+      });
+    }
+
+    function waitForPeerJS(cb) {
+      if (typeof Peer !== 'undefined') return cb();
+      document.getElementById('roomStatusText').textContent = '⏳ Memuat modul online...';
+      let tries = 0;
+      const t = setInterval(() => {
+        tries++;
+        if (typeof Peer !== 'undefined') {
+          clearInterval(t);
+          cb();
+        } else if (tries > 25) {
+          clearInterval(t);
+          document.getElementById('roomStatusText').textContent = '⚠️ Gagal memuat jaringan online. Coba refresh.';
+        }
+      }, 200);
+    }
+
+    function createOnlineRoom() {
+      waitForPeerJS(() => {
+        cleanupPeer();
+        myColor = 'w';
+        flipped = false;
+        initGame();
+
+        const code = Math.random().toString(36).substring(2, 7).toUpperCase();
+        currentRoomCode = code;
+        const peerId = 'zc-chess-' + code;
+
+        document.getElementById('myColorBadge').textContent = 'KAMU: PUTIH';
+        document.getElementById('roomStatusText').textContent = '⏳ Membuat room...';
+
+        peer = new Peer(peerId);
+        peer.on('open', () => {
+          const shareUrl = `${location.origin}${location.pathname}?room=${code}`;
+          document.getElementById('roomLinkInput').value = shareUrl;
+          document.getElementById('shareRow').style.display = 'flex';
+          document.getElementById('roomStatusText').textContent = '🟡 Menunggu teman klik link...';
+        });
+        peer.on('connection', incoming => {
+          if (conn && conn.open) { incoming.close(); return; }
+          setupConnection(incoming);
+        });
+        peer.on('error', err => {
+          document.getElementById('roomStatusText').textContent = '⚠️ Koneksi error: ' + (err.type || 'coba lagi');
+        });
+      });
+    }
+
+    function joinOnlineRoom(code) {
+      setMode('online', false);
+      myColor = 'b';
+      flipped = true;
+      currentRoomCode = code.toUpperCase();
+      initGame();
+
+      document.getElementById('createRow').style.display = 'none';
+      document.getElementById('shareRow').style.display = 'none';
+      document.getElementById('myColorBadge').textContent = 'KAMU: HITAM';
+      document.getElementById('roomStatusText').textContent = `⏳ Masuk ke room ${currentRoomCode}...`;
+
+      waitForPeerJS(() => {
+        cleanupPeer();
+        peer = new Peer();
+        peer.on('open', () => {
+          const c = peer.connect('zc-chess-' + currentRoomCode, { reliable: true });
+          setupConnection(c);
+        });
+        peer.on('error', () => {
+          document.getElementById('roomStatusText').textContent = '⚠️ Room tidak ditemukan / host sudah keluar';
+        });
+      });
+    }
+
+    function setMode(newMode, resetPeer = true) {
+      if (resetPeer) cleanupPeer();
+      mode = newMode;
+
+      document.getElementById('tabAi').classList.toggle('primary', mode === 'ai');
+      document.getElementById('tabLocal').classList.toggle('primary', mode === 'local');
+      document.getElementById('tabOnline').classList.toggle('primary', mode === 'online');
+
+      document.getElementById('diffBtn').style.display = mode === 'ai' ? 'inline-block' : 'none';
+      document.getElementById('roomPanel').classList.toggle('open', mode === 'online');
+
+      if (mode === 'online' && resetPeer) {
+        document.getElementById('createRow').style.display = 'flex';
+        document.getElementById('shareRow').style.display = 'none';
+        document.getElementById('roomStatusText').textContent = 'Buat room lalu kirim link ke grup WA';
+        document.getElementById('myColorBadge').textContent = 'ONLINE';
+      }
+
+      document.getElementById('undoBtn').disabled = (mode === 'online');
+      document.getElementById('hintBtn').disabled = (mode === 'online');
+
+      if (resetPeer) {
+        flipped = false;
+        initGame();
+      }
+    }
+
+    function render() {
+      const boardEl = document.getElementById('board');
+      boardEl.innerHTML = '';
+
+      const movesNow = legalMoves(state, state.turn);
+      const checked = inCheck(state, state.turn);
+      const kingPos = checked ? findKing(state, state.turn) : null;
+
+      const statusText = document.getElementById('statusText');
+      const turnBadge = document.getElementById('turnBadge');
+      const checkInfo = document.getElementById('checkInfo');
+
+      if (movesNow.length === 0) {
+        if (checked) {
+          const winner = state.turn === 'w' ? 'Hitam' : 'Putih';
+          statusText.textContent = `🏆 Skakmat! ${winner} Menang`;
+          turnBadge.textContent = 'SELESAI';
+        } else {
+          statusText.textContent = '🤝 Seri (Stalemate)';
+          turnBadge.textContent = 'SERI';
+        }
+      } else if (mode === 'online' && !onlineConnected) {
+        statusText.textContent = '⏳ Menunggu lawan terhubung...';
+        turnBadge.textContent = 'ONLINE';
+      } else if (aiThinking) {
+        statusText.textContent = '🤖 Bot AI sedang berpikir...';
+        turnBadge.textContent = 'HITAM';
+      } else if (mode === 'online') {
+        const isMyTurn = state.turn === myColor;
+        statusText.textContent = isMyTurn ? 'Giliran Kamu!' : 'Menunggu giliran lawan...';
+        turnBadge.textContent = state.turn === 'w' ? 'PUTIH' : 'HITAM';
+      } else {
+        statusText.textContent = state.turn === 'w' ? 'Giliran Putih' : 'Giliran Hitam';
+        turnBadge.textContent = state.turn === 'w' ? 'PUTIH' : 'HITAM';
+      }
+
+      checkInfo.textContent = checked && movesNow.length > 0 ? '⚠️ SKAK!' : '';
+      document.getElementById('moveCount').textContent = `Langkah: ${state.moves}`;
+      document.getElementById('capTop').textContent = state.captured.w.map(p => GLYPHS[p]).join('');
+      document.getElementById('capBottom').textContent = state.captured.b.map(p => GLYPHS[p]).join('');
+
+      const files = ['a','b','c','d','e','f','g','h'];
+      for (let vr = 0; vr < 8; vr++) {
+        for (let vc = 0; vc < 8; vc++) {
+          const r = flipped ? 7 - vr : vr;
+          const c = flipped ? 7 - vc : vc;
+
+          const sq = document.createElement('div');
+          sq.className = 'sq ' + ((r + c) % 2 === 0 ? 'light' : 'dark');
+
+          if (state.lastMove && ((state.lastMove.fr === r && state.lastMove.fc === c) || (state.lastMove.tr === r && state.lastMove.tc === c))) sq.classList.add('last');
+          if (hintMove && ((hintMove.fr === r && hintMove.fc === c) || (hintMove.tr === r && hintMove.tc === c))) sq.classList.add('last');
+          if (selected && selected.r === r && selected.c === c) sq.classList.add('selected');
+          if (drag && drag.isDragging && drag.r === r && drag.c === c) sq.classList.add('dragging-origin');
+          if (hoverSq && hoverSq.r === r && hoverSq.c === c) sq.classList.add('drag-hover');
+          if (kingPos && kingPos.r === r && kingPos.c === c) sq.classList.add('in-check');
+
+          if (vc === 0) {
+            const rankEl = document.createElement('span');
+            rankEl.className = 'coord rank';
+            rankEl.textContent = 8 - r;
+            sq.appendChild(rankEl);
+          }
+          if (vr === 7) {
+            const fileEl = document.createElement('span');
+            fileEl.className = 'coord file';
+            fileEl.textContent = files[c];
+            sq.appendChild(fileEl);
+          }
+
+          const p = state.board[r][c];
+          if (p) {
+            const pEl = document.createElement('span');
+            pEl.className = 'piece ' + (colorOf(p) === 'w' ? 'white' : 'black');
+            pEl.textContent = GLYPHS[p];
+            sq.appendChild(pEl);
+          }
+
+          const targetMove = legalTargets.find(m => m.tr === r && m.tc === c);
+          if (targetMove) {
+            const marker = document.createElement('div');
+            marker.className = p ? 'ring' : 'dot';
+            sq.appendChild(marker);
+          }
+
+          boardEl.appendChild(sq);
+        }
+      }
+    }
+
+    document.getElementById('tabAi').onclick = () => setMode('ai');
+    document.getElementById('tabLocal').onclick = () => setMode('local');
+    document.getElementById('tabOnline').onclick = () => setMode('online');
+    document.getElementById('createRoomBtn').onclick = createOnlineRoom;
+
+    document.getElementById('copyLinkBtn').onclick = async () => {
+      const val = document.getElementById('roomLinkInput').value;
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        document.getElementById('copyLinkBtn').textContent = '✅ Tersalin';
+        setTimeout(() => document.getElementById('copyLinkBtn').textContent = '📋 Salin', 1500);
+      } catch {}
+    };
+
+    document.getElementById('waShareBtn').onclick = () => {
+      const val = document.getElementById('roomLinkInput').value;
+      if (!val) return;
+      const msg = encodeURIComponent(`♟️ Ayo main catur bareng aku di Chess Zerocavestra!\nKlik link ini untuk masuk sebagai Hitam:\n${val}`);
+      window.open(`https://wa.me/?text=${msg}`, '_blank');
+    };
+
+    document.getElementById('themeBtn').onclick = () => {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      document.getElementById('themeBtn').textContent = next === 'dark' ? '🌙' : '☀️';
+    };
+
+    document.getElementById('flipBtn').onclick = () => { flipped = !flipped; render(); };
+
+    document.getElementById('diffBtn').onclick = () => {
+      aiLevel = aiLevel === 2 ? 1 : 2;
+      document.getElementById('diffBtn').textContent = aiLevel === 2 ? '⚡ Sedang' : '🌱 Mudah';
+    };
+
+    document.getElementById('undoBtn').onclick = () => {
+      if (mode === 'online' || aiThinking || !history.length) return;
+      if (mode === 'ai' && history.length >= 2 && state.turn === 'w') {
+        history.pop();
+        state = history.pop();
+      } else {
+        state = history.pop();
+      }
+      selected = null; legalTargets = []; hintMove = null;
+      render();
+    };
+
+    document.getElementById('hintBtn').onclick = () => {
+      if (mode === 'online' || aiThinking) return;
+      hintMove = pickBestMove(state, 2);
+      if (hintMove) {
+        selected = { r: hintMove.fr, c: hintMove.fc };
+        legalTargets = legalMoves(state, state.turn).filter(m => m.fr === hintMove.fr && m.fc === hintMove.fc);
+        render();
+      }
+    };
+
+    document.getElementById('resetBtn').onclick = () => {
+      initGame();
+      if (mode === 'online' && conn && conn.open) conn.send({ type: 'reset' });
+    };
+
+    const urlRoom = new URLSearchParams(location.search).get('room');
+    if (urlRoom) {
+      joinOnlineRoom(urlRoom);
+    } else {
+      setMode('ai');
+    }
+  </script>
+</body>
+</html>
